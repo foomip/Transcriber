@@ -789,3 +789,48 @@ def test_load_llama_cpp_model_retries_cpu_after_gpu_failure(tmp_path, monkeypatc
 
     assert [call["n_gpu_layers"] for call in calls] == [10, 0]
     assert backend.model_kwargs["n_gpu_layers"] == 10
+
+
+# ---------------------------------------------------------------------------
+# Speaker-aware prompt variants
+# ---------------------------------------------------------------------------
+
+
+def test_build_user_message_keeps_the_no_diarization_wording_without_labels():
+    message = analysis._build_user_message("Transcript body", BASE_META)
+
+    assert "no speaker diarization" in message
+    assert "Participants: Unknown (no speaker diarization)" in message
+
+
+def test_build_user_message_switches_to_label_aware_wording_with_labels():
+    meta = dict(BASE_META, speakers="ME (local microphone), REMOTE (desktop audio)")
+
+    message = analysis._build_user_message(
+        "[00:00:00.00 -> 00:00:01.00]  [ME] Hello team", meta
+    )
+
+    assert "no speaker diarization" not in message
+    assert "Participants: ME (local microphone), REMOTE (desktop audio)" in message
+    assert "[ME]" in message
+    assert "[REMOTE]" in message
+
+
+def test_build_compact_user_message_mentions_the_channel_labels():
+    meta = dict(BASE_META, speakers="ME (local microphone), REMOTE (desktop audio)")
+
+    message = analysis._build_compact_user_message("Transcript body", meta)
+
+    assert "no speaker diarization" not in message
+    assert "[ME]" in message
+    assert "[REMOTE]" in message
+
+
+def test_content_words_ignores_channel_labels():
+    words = analysis.utils._content_words(
+        "[00:00:00.00 -> 00:00:01.00]  [ME] Budget approved\n"
+        "[00:00:01.00 -> 00:00:02.00]  [REMOTE] Budget approved"
+    )
+
+    assert "speaker" not in words
+    assert words.count("budget") == 2

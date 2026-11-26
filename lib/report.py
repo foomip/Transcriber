@@ -179,10 +179,13 @@ def compile(
         f"**Duration:** {meta['duration']}  ",
         f"**Requested language:** {meta.get('requested_language', 'Auto-detect')}  ",
         detected_lang_line,
-        "",
-        "---",
-        "",
     ]
+
+    speakers = meta.get("speakers")
+    if speakers:
+        lines.insert(-1, f"**Speakers:** {speakers}  ")
+
+    lines.extend(["", "---", ""])
 
     for heading, text in sections:
         lines.extend([heading, "", text, ""])

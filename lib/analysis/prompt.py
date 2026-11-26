@@ -18,9 +18,31 @@ ANALYSIS_SYSTEM_PROMPT = (
     "- Note trade-offs discussed, risks identified, blockers raised, and open questions left unresolved.\n"
     "- Distinguish clearly between what was decided versus what is still being debated or deferred.\n"
     "- When multiple speakers contribute to a point, synthesize the consensus (or disagreement).\n\n"
-    "IMPORTANT: This transcript has no speaker diarization — it is hard to tell who said what. Only attribute a statement to a specific person if the transcript makes it unambiguous (e.g., someone introduces themselves, or explicitly says 'I will do X'). Otherwise, describe the content without naming who said it.\n\n"
+    "IMPORTANT: This transcript has no speaker diarization, so it is hard to tell who said what. Only attribute a statement to a specific person if the transcript makes it unambiguous (e.g., someone introduces themselves, or explicitly says 'I will do X'). Otherwise, describe the content without naming who said it.\n\n"
     "Use ONLY facts present in the transcript. Do not invent names, dates, events, decisions, background details, or external context. If the transcript does not contain information for a requested section, say so explicitly."
 )
+
+# Used instead of ANALYSIS_SYSTEM_PROMPT when the transcript carries channel
+# labels. The labels separate the local microphone from the desktop loopback,
+# not individuals, so the wording must not imply real diarization.
+LABELLED_ANALYSIS_SYSTEM_PROMPT = (
+    "You are an expert meeting analyst. Analyze the transcript carefully and extract every detail that matters for decision-making, project direction, or follow-up action.\n\n"
+    "- Capture specific numbers, dates, deadlines, and dependencies wherever they appear.\n"
+    "- Note trade-offs discussed, risks identified, blockers raised, and open questions left unresolved.\n"
+    "- Distinguish clearly between what was decided versus what is still being debated or deferred.\n"
+    "- When multiple speakers contribute to a point, synthesize the consensus (or disagreement).\n\n"
+    "IMPORTANT: Lines are prefixed with the audio channel they came from: [ME] is the local microphone (the user of this machine) and [REMOTE] is the meeting audio captured from the desktop, which may contain several different people. Use these labels to separate what the local user said from what other participants said. Never guess a real name, and never treat [REMOTE] as a single individual.\n\n"
+    "Use ONLY facts present in the transcript. Do not invent names, dates, events, decisions, background details, or external context. If the transcript does not contain information for a requested section, say so explicitly."
+)
+
+
+def _has_speaker_labels(meta: dict[str, str]) -> bool:
+    return bool(meta.get("speakers"))
+
+
+def system_prompt_for(meta: dict[str, str]) -> str:
+    """Return the analysis system prompt that matches the transcript labels."""
+    return LABELLED_ANALYSIS_SYSTEM_PROMPT if _has_speaker_labels(meta) else ANALYSIS_SYSTEM_PROMPT
 
 # Each tuple: (markdown heading, analysis instruction)
 SUMMARY_TASKS: list[tuple[str, str]] = [
@@ -63,8 +85,20 @@ def _build_user_message(
 
         <transcript text>
     """
+    labelled = _has_speaker_labels(meta)
+    speaker_note = (
+        "Lines prefixed [ME] are the local user; [REMOTE] is the meeting audio "
+        "from the desktop and may contain several different people. "
+        if labelled
+        else "Speaker diarization was not used, so ownership may be uncertain. "
+    )
     section_instructions = "\n".join(
         f"{heading}\n{instruction}" for heading, instruction in SUMMARY_TASKS
+    )
+    participants = (
+        meta["speakers"]
+        if labelled
+        else "Unknown (no speaker diarization)"
     )
 
     return (
@@ -74,6 +108,7 @@ def _build_user_message(
         "If there are no action items or no key decisions, write that none were explicitly stated. "
         "Return only the requested Markdown sections and their content.\n\n"
         f"{section_instructions}\n\n"
+        f"Speaker labels: {speaker_note}\n"
         f"Title: {meta['title']}\n"
         f"Date: {meta['date']}\n"
         f"Time: {meta['time']}\n"
@@ -82,7 +117,7 @@ def _build_user_message(
         f"Detected transcription language: {meta.get('detected_language', 'Unknown')}\n"
         f"Language detection confidence: {meta.get('language_probability', 'Unknown')}\n"
         f"Transcription model: {meta.get('transcription_model', 'Unknown')}\n"
-        f"Participants: Unknown (no speaker diarization)\n\n"
+        f"Participants: {participants}\n\n"
         "----------\n\n"
         f"{transcript_body}"
     )
@@ -90,11 +125,11 @@ def _build_user_message(
 
 def _build_compact_user_message(
     transcript_body: str,
-    _meta: dict[str, str],
+    meta: dict[str, str],
 ) -> str:
     headings = "\n".join(heading for heading, _instruction in SUMMARY_TASKS)
     return (
-        f"{ANALYSIS_SYSTEM_PROMPT}\n\n"
+        f"{system_prompt_for(meta)}\n\n"
         "Return a Markdown report with these exact headings:\n"
         f"{headings}\n"
         "If a section has no explicit information, say none was explicitly stated.\n\n"

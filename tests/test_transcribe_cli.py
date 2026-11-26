@@ -143,3 +143,27 @@ def test_run_exits_without_report_when_no_speech_is_detected(tmp_path, monkeypat
 
     assert exc_info.value.code == 0
     assert not (tmp_path / "meeting_20260528_0930_transcript.txt").exists()
+
+
+def test_transcript_file_lines_include_speakers_when_present():
+    result = make_result()
+    labelled = transcription.TranscriptionResult(
+        lines=["[00:00:00.00 -> 00:01:05.00]  [ME] Hello team"],
+        requested_language=result.requested_language,
+        requested_language_description=result.requested_language_description,
+        detected_language=result.detected_language,
+        detected_language_description=result.detected_language_description,
+        language_probability=result.language_probability,
+        model_size=result.model_size,
+        speakers="ME (local microphone), REMOTE (desktop audio)",
+    )
+
+    lines = transcribe.transcript_file_lines("/tmp/meeting.wav", labelled)
+
+    assert "Speakers: ME (local microphone), REMOTE (desktop audio)" in lines
+
+
+def test_transcript_file_lines_omit_speakers_by_default():
+    lines = transcribe.transcript_file_lines("/tmp/meeting.wav", make_result())
+
+    assert not any(line.startswith("Speakers:") for line in lines)

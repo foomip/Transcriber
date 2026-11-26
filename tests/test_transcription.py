@@ -10,9 +10,16 @@ import sys
 from types import SimpleNamespace
 
 import ctranslate2
+import pytest
 
 from lib import transcription
 from lib.hardware import parse_rocm_product_name
+
+
+@pytest.fixture(autouse=True)
+def ctranslate2_sees_one_gpu(monkeypatch):
+    """Default to a GPU-visible CTranslate2 so GPU-path tests do not depend on the host."""
+    monkeypatch.setattr(ctranslate2, "get_cuda_device_count", lambda: 1, raising=False)
 
 
 class NullProgressTimer:
@@ -167,6 +174,41 @@ def test_detect_device_does_not_fall_back_to_cpu_for_rocm(monkeypatch):
 
     device, _ = transcription.detect_device()
     assert device == "cuda", "ROCm GPU should use CTranslate2 device='cuda', not 'cpu'"
+
+
+@pytest.mark.parametrize(
+    ("gpu_kind", "gpu_name"),
+    [("cuda", "NVIDIA RTX 3060"), ("rocm", "Radeon 760M")],
+)
+def test_detect_device_falls_back_to_cpu_when_ctranslate2_sees_no_device(
+    monkeypatch, gpu_kind, gpu_name
+):
+    """A GPU reported by the OS but not visible to CTranslate2 (e.g. PyPI CUDA-only wheel
+    on an AMD host) must not reach WhisperModel(device='cuda')."""
+    monkeypatch.setattr(transcription, "detect_gpu", lambda: (gpu_kind, gpu_name))
+    monkeypatch.setattr(ctranslate2, "get_cuda_device_count", lambda: 0)
+
+    assert transcription.detect_device() == ("cpu", "int8")
+
+
+def test_detect_device_falls_back_to_cpu_when_device_count_query_raises(monkeypatch):
+    monkeypatch.setattr(transcription, "detect_gpu", lambda: ("rocm", "AMD GPU"))
+
+    def _raise():
+        raise RuntimeError("CUDA driver version is insufficient")
+
+    monkeypatch.setattr(ctranslate2, "get_cuda_device_count", _raise)
+
+    assert transcription.detect_device() == ("cpu", "int8")
+
+
+def test_detect_device_keeps_gpu_path_when_device_count_api_is_missing(monkeypatch):
+    """Older CTranslate2 builds without get_cuda_device_count keep the GPU path."""
+    monkeypatch.setattr(transcription, "detect_gpu", lambda: ("rocm", "AMD GPU"))
+    monkeypatch.delattr(ctranslate2, "get_cuda_device_count", raising=False)
+    monkeypatch.setattr(ctranslate2, "get_supported_compute_types", lambda _device: ["float16"])
+
+    assert transcription.detect_device() == ("cuda", "float16")
 
 
 # ---------------------------------------------------------------------------
@@ -382,3 +424,133 @@ def test_transcribe_audio_auto_falls_back_once_after_whisper_cpp_error(monkeypat
 
     assert result.engine == "faster-whisper"
     assert fallback_calls == [("cpu", "int8")]
+
+
+# ---------------------------------------------------------------------------
+# Speaker channel attribution
+# ---------------------------------------------------------------------------
+
+
+def test_format_transcript_line_omits_speaker_when_absent():
+    line = transcription.format_transcript_line(0.0, 4.5, " Hello there ", None)
+
+    assert line == "[00:00:00.00 -> 00:00:04.50]  Hello there"
+
+
+def test_format_transcript_line_includes_speaker_when_present():
+    line = transcription.format_transcript_line(0.0, 4.5, " Hello there ", "ME")
+
+    assert line == "[00:00:00.00 -> 00:00:04.50]  [ME] Hello there"
+
+
+def test_transcribe_audio_labels_segments_from_the_channel_marker(monkeypatch, tmp_path):
+    import numpy as np
+
+    from lib import diarization
+
+    audio = tmp_path / "meeting.wav"
+    pcm = np.zeros((16000, 2), dtype="<i2")
+    pcm[:, 0] = (np.sin(np.linspace(0, 60, 16000)) * 12000).astype("<i2")
+    with __import__("wave").open(str(audio), "wb") as handle:
+        handle.setnchannels(2)
+        handle.setsampwidth(2)
+        handle.setframerate(16000)
+        handle.writeframes(pcm.tobytes())
+    diarization.write_channel_marker(str(audio))
+
+    class FakeWhisperModel:
+        def __init__(self, model_size, *, device, compute_type):
+            pass
+
+        def transcribe(self, audio_path, *, beam_size=5, language=None):
+            segments = [SimpleNamespace(start=0.0, end=0.5, text=" Hello there ")]
+            info = SimpleNamespace(language="en", language_probability=0.94)
+            return segments, info
+
+    monkeypatch.setattr(transcription, "WhisperModel", FakeWhisperModel)
+    monkeypatch.setattr(transcription, "ProgressTimer", NullProgressTimer)
+
+    result = transcription.transcribe_audio(str(audio), "cpu", "int8", language="en")
+
+    assert result.lines == ["[00:00:00.00 -> 00:00:00.50]  [REMOTE] Hello there"]
+
+
+def test_transcribe_audio_leaves_lines_unchanged_without_a_channel_marker(
+    monkeypatch, tmp_path
+):
+    class FakeWhisperModel:
+        def __init__(self, model_size, *, device, compute_type):
+            pass
+
+        def transcribe(self, audio_path, *, beam_size=5, language=None):
+            segments = [SimpleNamespace(start=0.0, end=0.5, text=" Hello there ")]
+            info = SimpleNamespace(language="en", language_probability=0.94)
+            return segments, info
+
+    monkeypatch.setattr(transcription, "WhisperModel", FakeWhisperModel)
+    monkeypatch.setattr(transcription, "ProgressTimer", NullProgressTimer)
+
+    result = transcription.transcribe_audio(
+        str(tmp_path / "plain.wav"), "cpu", "int8", language="en"
+    )
+
+    assert result.lines == ["[00:00:00.00 -> 00:00:00.50]  Hello there"]
+
+
+def test_transcribe_audio_survives_an_unreadable_stereo_file(monkeypatch, tmp_path):
+    from lib import diarization
+
+    audio = tmp_path / "broken.wav"
+    audio.write_bytes(b"not a wav")
+    diarization.write_channel_marker(str(audio))
+
+    class FakeWhisperModel:
+        def __init__(self, model_size, *, device, compute_type):
+            pass
+
+        def transcribe(self, audio_path, *, beam_size=5, language=None):
+            segments = [SimpleNamespace(start=0.0, end=0.5, text=" Hello there ")]
+            info = SimpleNamespace(language="en", language_probability=0.94)
+            return segments, info
+
+    monkeypatch.setattr(transcription, "WhisperModel", FakeWhisperModel)
+    monkeypatch.setattr(transcription, "ProgressTimer", NullProgressTimer)
+
+    result = transcription.transcribe_audio(str(audio), "cpu", "int8", language="en")
+
+    assert result.lines == ["[00:00:00.00 -> 00:00:00.50]  Hello there"]
+
+
+def test_transcribe_audio_auto_labels_whisper_cpp_segments(monkeypatch, tmp_path):
+    from lib import diarization, vulkan, whisper_cpp
+    from lib.vulkan import VulkanDevice, VulkanProbeResult
+
+    audio = tmp_path / "stereo.wav"
+    audio.write_bytes(b"stereo marker only")
+    diarization.write_channel_marker(str(audio))
+
+    device = VulkanDevice(1, "Radeon", "discrete", 0x1002, 8, 7)
+    monkeypatch.setenv("TRANSCRIBER_RUNTIME_PROFILE", "vulkan")
+    monkeypatch.setenv("TRANSCRIBER_TRANSCRIPTION_BACKEND", "auto")
+    monkeypatch.setattr(
+        vulkan, "probe_vulkan", lambda: VulkanProbeResult(True, device, (device,))
+    )
+    monkeypatch.setattr(whisper_cpp, "ensure_model", lambda: tmp_path / "model.bin")
+    monkeypatch.setattr(
+        whisper_cpp,
+        "transcribe",
+        lambda *args, **kwargs: whisper_cpp.WhisperCppResult(
+            ((0.0, 1.25, "Hello"),), "en", 0.95
+        ),
+    )
+    monkeypatch.setattr(
+        diarization,
+        "attribute_segments",
+        lambda audio_path, segments: diarization.ChannelAttribution(
+            labels=("REMOTE", "ME"), segment_labels=["ME"]
+        ),
+    )
+
+    result = transcription.transcribe_audio_auto(str(audio))
+
+    assert result.lines == ["[00:00:00.00 -> 00:00:01.25]  [ME] Hello"]

@@ -34,6 +34,7 @@ class TranscriptionResult:
     language_probability: float
     model_size: str
     engine: str = "faster-whisper"
+    speakers: str | None = None
 
 
 class WhisperTranscriber(Protocol):
@@ -87,6 +88,22 @@ def _best_gpu_compute_type() -> str:
     return "float16"
 
 
+def _ctranslate2_sees_gpu() -> bool:
+    """Return True when CTranslate2 reports at least one usable GPU device.
+
+    A GPU visible to the OS (e.g. AMD via /dev/kfd) is useless to a CUDA-only
+    CTranslate2 wheel, so the device count is the authority. Builds without the
+    query keep the previous behaviour; a query error counts as no device.
+    """
+    count_fn = getattr(ctranslate2, "get_cuda_device_count", None)
+    if not callable(count_fn):
+        return True
+    try:
+        return int(cast(Any, count_fn)()) > 0
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def detect_device() -> tuple[str, str]:
     """
     Return ``(device, compute_type)`` for Faster-Whisper / CTranslate2.
@@ -101,6 +118,13 @@ def detect_device() -> tuple[str, str]:
     preference order: float16 → int8_float16 → float32 → int8.
     """
     kind, device_name = detect_gpu()
+
+    if kind in {"cuda", "rocm"} and not _ctranslate2_sees_gpu():
+        print(
+            f"  ⚠️  {device_name} detected, but CTranslate2 sees no GPU device "
+            "(CUDA-only or CPU build) - running on CPU"
+        )
+        return "cpu", _CPU_COMPUTE_TYPE
 
     if kind == "cuda":
         compute_type = _best_gpu_compute_type()
@@ -136,6 +160,58 @@ def fmt_ts(seconds: float) -> str:
     m = int((seconds % 3600) // 60)
     s = seconds % 60
     return f"{h:02d}:{m:02d}:{s:05.2f}"
+
+
+def format_transcript_line(start: float, end: float, text: str, speaker: str | None) -> str:
+    """Build one transcript line, prefixed with the speaker when known.
+
+    ``speaker`` is a channel label such as ``"ME"`` or ``"REMOTE"``; when it
+    is None the line is byte-identical to the unlabelled format.
+    """
+    prefix = f"[{speaker}] " if speaker else ""
+    return f"[{fmt_ts(start)} -> {fmt_ts(end)}]  {prefix}{text.strip()}"
+
+
+def segment_speakers(
+    audio_path: str,
+    segments: list[tuple[float, float]],
+) -> list[str | None]:
+    """Return a channel label per segment, or all None when unavailable.
+
+    Attribution needs a stereo recording plus the marker written by
+    record_meeting.sh; anything else falls back to today's unlabelled output.
+    """
+    from lib import diarization
+
+    if not diarization.has_channel_marker(audio_path):
+        return [None] * len(segments)
+    try:
+        attribution = diarization.attribute_segments(audio_path, segments)
+    except diarization.DiarizationError as exc:
+        print(f"  ⚠️  Speaker channel attribution unavailable: {exc}")
+        return [None] * len(segments)
+    print(
+        "  🗣️  Speaker channels detected: "
+        + ", ".join(attribution.labels)
+    )
+    return attribution.segment_labels
+
+
+def describe_speakers(speakers: list[str | None]) -> str | None:
+    """Summarise the labels present in *speakers* for report metadata."""
+    from lib import diarization
+
+    present = [label for label in speakers if label]
+    if not present:
+        return None
+    descriptions = {
+        diarization.MIC_CHANNEL_LABEL: "local microphone",
+        diarization.DESKTOP_CHANNEL_LABEL: "desktop audio",
+    }
+    return ", ".join(
+        f"{label} ({descriptions.get(label, 'unknown channel')})"
+        for label in dict.fromkeys(present)
+    )
 
 
 def transcribe_audio(
@@ -186,8 +262,10 @@ def transcribe_audio(
         "  Collecting transcript segments...",
         done_message="Transcript segments collected",
     ):
-        for seg in segments:
-            line = f"[{fmt_ts(seg.start)} -> {fmt_ts(seg.end)}]  {seg.text.strip()}"
+        speakers = segment_speakers(audio_path, [(seg.start, seg.end) for seg in segments])
+        speaker_summary = describe_speakers(speakers)
+        for seg, speaker in zip(segments, speakers):
+            line = format_transcript_line(seg.start, seg.end, seg.text, speaker)
             lines.append(line)
 
     for line in lines:
@@ -202,6 +280,7 @@ def transcribe_audio(
         language_probability=info.language_probability,
         model_size=WHISPER_MODEL_SIZE,
         engine="faster-whisper",
+        speakers=speaker_summary,
     )
 
 
@@ -281,9 +360,10 @@ def transcribe_audio_auto(
         return _faster_whisper_fallback(audio_path, language, force_cpu=True)
 
     detected_description = language_description(raw_result.detected_language) or "Unknown"
+    speakers = segment_speakers(audio_path, [(start, end) for start, end, _ in raw_result.segments])
     lines = [
-        f"[{fmt_ts(start)} -> {fmt_ts(end)}]  {text}"
-        for start, end, text in raw_result.segments
+        format_transcript_line(start, end, text, speaker)
+        for (start, end, text), speaker in zip(raw_result.segments, speakers)
     ]
     for line in lines:
         print(line)
@@ -301,4 +381,5 @@ def transcribe_audio_auto(
         language_probability=raw_result.language_probability,
         model_size=WHISPER_MODEL_SIZE,
         engine="whisper.cpp",
+        speakers=describe_speakers(speakers),
     )

@@ -80,6 +80,11 @@ def transcript_file_lines(
             result.detected_language_description,
         ),
         f"Detection confidence: {result.language_probability:.0%}",
+        *(
+            [f"Speakers: {result.speakers}"]
+            if result.speakers
+            else []
+        ),
         "",
         "# Transcript",
         "",
@@ -146,6 +151,8 @@ def run(audio_path: str, language: str | None = None) -> None:
     )
     meta["language_probability"] = f"{result.language_probability:.0%}"
     meta["transcription_model"] = f"{result.engine} {result.model_size}"
+    if result.speakers:
+        meta["speakers"] = result.speakers
     transcript_body  = report.build_transcript_body(result.lines)
 
     try:

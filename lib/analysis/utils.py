@@ -33,10 +33,17 @@ class AnalysisModelError(RuntimeError):
     """Raised when the configured analysis model cannot be loaded or initialized."""
 
 
+_SPEAKER_PREFIX = re.compile(r"^\[[^\]]+\]\s*")
+
+
 def _content_words(text: str) -> list[str]:
+    # Channel labels such as [ME] would otherwise dominate the term counts.
+    without_labels = "\n".join(
+        _SPEAKER_PREFIX.sub("", line) for line in text.splitlines()
+    )
     return [
         token
-        for token in re.findall(r"[a-z][a-z0-9']+", text.lower())
+        for token in re.findall(r"[a-z][a-z0-9']+", without_labels.lower())
         if len(token) >= 4 and token not in _STOP_WORDS
     ]
 

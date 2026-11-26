@@ -40,6 +40,7 @@ Record any online meeting **or** point it at a YouTube video - transcribe with [
     - [Whisper model size](#whisper-model-size)
     - [Analysis model](#analysis-model)
     - [Transcript prompt budget](#transcript-prompt-budget)
+    - [Speaker channel labels](#speaker-channel-labels)
   - [Platform Notes - Pop!\_OS 24.04 with COSMIC Desktop](#platform-notes---pop_os-2404-with-cosmic-desktop)
     - [Dummy Output bug (kernel 6.16.x)](#dummy-output-bug-kernel-616x)
   - [Troubleshooting](#troubleshooting)
@@ -56,9 +57,9 @@ Record any online meeting **or** point it at a YouTube video - transcribe with [
 │  record_meeting.sh  │ ──────────▶  │    transcribe.py     │
 │                     │              │                      │
 │  PipeWire / FFmpeg  │              │  Faster-Whisper      │
-│  Desktop audio +    │              │  → timestamped       │
-│  Microphone mixed   │              │    transcript (.txt) │
-│  → 16 kHz mono WAV  │              │                      │  TXT + MD
+│  Desktop audio (L)  │              │  → timestamped       │
+│  + Microphone (R)   │              │    transcript (.txt) │
+│  → 16 kHz stereo WAV│              │  + [ME]/[REMOTE]     │  TXT + MD
 └─────────────────────┘              │  Analysis model      │ ──────────▶  output/
                                      │  → meeting report    │
                                      │    (.md)             │
@@ -363,7 +364,7 @@ You will need **two terminal windows** open side by side.
 ./record_meeting.sh
 ```
 
-The script auto-detects your default audio output (desktop/system audio) and microphone, mixes them into a single stream, and begins writing a 16 kHz mono WAV file. The filename is stamped with the current date and time automatically:
+The script auto-detects your default audio output (desktop/system audio) and microphone and begins writing a 16 kHz stereo WAV file: the desktop audio on the left channel and the microphone on the right. Keeping the two apart lets `transcribe.py` label each transcript line with the channel it came from. Set `TRANSCRIBER_RECORD_CHANNELS=mono` to go back to a single mixed stream (no speaker labels). The filename is stamped with the current date and time automatically:
 
 ```
 🔍 Searching for PipeWire/PulseAudio devices...
@@ -490,10 +491,15 @@ Detection confidence: 97%
 
 # Transcript
 
-[00:00:04.50 -> 00:00:12.30]  Hey everyone, let's look at the database schema update.
-[00:00:12.80 -> 00:00:21.10]  We need to make sure the user_id column is indexed before deploying to staging.
-[01:02:03.45 -> 01:02:08.90]  Agreed - let's get that merged by end of week.
+[00:00:04.50 -> 00:00:12.30]  [REMOTE] Hey everyone, let's look at the database schema update.
+[00:00:12.80 -> 00:00:21.10]  [ME] We need to make sure the user_id column is indexed before deploying to staging.
+[01:02:03.45 -> 01:02:08.90]  [REMOTE] Agreed - let's get that merged by end of week.
 ```
+
+When the recording carries channel labels the metadata block also gains a
+`Speakers:` line, for example
+`Speakers: REMOTE (desktop audio), ME (local microphone)`. Recordings made
+without the marker (mono, or any older file) keep the unlabelled format.
 
 ### Transcript format - YouTube
 
@@ -652,6 +658,36 @@ To force a specific cap for one run, set `TRANSCRIBER_MAX_TRANSCRIPT_CHARS`:
 ```bash
 TRANSCRIBER_MAX_TRANSCRIPT_CHARS=80000 python transcribe.py meeting_20260527_114300.wav
 ```
+
+### Speaker channel labels
+
+Whisper itself cannot tell speakers apart, so the recorder keeps the two audio
+sources on separate channels and `transcribe.py` labels each transcript segment
+with the channel that dominated it:
+
+- `[ME]` - the local microphone, i.e. you.
+- `[REMOTE]` - the meeting audio captured from the desktop. This may contain
+  several different people; the label does not separate them.
+
+Attribution is a frame-level energy comparison (100 ms frames, per-channel
+noise floor, 6 dB dominance margin, 70% majority). Segments that are silent,
+that overlap, or where both channels are within the margin are left unlabelled
+rather than guessed. No extra dependency, model download, or network access is
+involved.
+
+Requirements and behaviour:
+
+- The recording must be the default stereo layout. `record_meeting.sh` writes a
+  `<name>.wav.channels.json` marker next to the WAV before it starts; without
+  that marker (mono recordings, older files, third-party audio) the transcript
+  is byte-identical to the unlabelled format.
+- Set `TRANSCRIBER_RECORD_CHANNELS=mono` to record a single mixed stream.
+- Stereo doubles the WAV size, to roughly 230 MB per hour.
+- Headphones give the cleanest separation. On speakers, remote audio leaking
+  into the microphone shows up as unlabelled segments, which is the safe
+  outcome.
+- This is channel attribution, not acoustic speaker diarization. Telling two
+  remote participants apart needs a real diarization model.
 
 ---
 

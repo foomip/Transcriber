@@ -109,3 +109,30 @@ def test_compile_omits_confidence_suffix_when_language_probability_is_empty():
 
     assert "**Detected language:** German (de)" in markdown
     assert "confidence" not in markdown
+
+
+def test_build_transcript_body_keeps_the_speaker_label():
+    body = report.build_transcript_body(
+        ["[00:00:00.00 -> 00:00:02.00]  [ME] First sentence"]
+    )
+
+    assert body == "[ME] First sentence"
+
+
+def test_compile_includes_the_speaker_line_when_present():
+    markdown = report.compile(
+        {
+            "date": "May 28, 2026",
+            "duration": "12 minutes",
+            "speakers": "ME (local microphone), REMOTE (desktop audio)",
+        },
+        [],
+    )
+
+    assert "**Speakers:** ME (local microphone), REMOTE (desktop audio)" in markdown
+
+
+def test_compile_omits_the_speaker_line_when_absent():
+    markdown = report.compile({"date": "May 28, 2026", "duration": "12 minutes"}, [])
+
+    assert "**Speakers:**" not in markdown
